@@ -14,8 +14,12 @@
  * limitations under the License.
  */
 
+import de.undercouch.gradle.tasks.download.Download
+import groovy.json.JsonSlurper
+
 plugins {
     id 'maven-publish'
+    id 'de.undercouch.download' version '5.7.0'
 }
 
 group = 'com.thoughtworks.go'
@@ -26,10 +30,9 @@ static String versionOf(String dependencySpec) {
 }
 
 ext {
-    goVersion = '26.3.0'
-
     deps = [
         assertJ         : 'org.assertj:assertj-core:3.27.7',
+        goPluginApi     : 'cd.go.plugin:go-plugin-api:26.2.0',
         gson            : 'com.google.code.gson:gson:2.15.0',
         jgit            : 'org.eclipse.jgit:org.eclipse.jgit:7.8.1.202611041320-r',
         junit5          : 'org.junit:junit-bom:6.1.3',
@@ -39,6 +42,22 @@ ext {
     ]
 
     versions = project.ext.deps.collectEntries { lib, libGav -> [lib, versionOf(libGav)] }
+
+    // Builds against the latest released plugin API by default. To check that a GoCD build's (unreleased) API hasn't
+    // broken any of these plugins, point -PgoPluginApiDir at a directory containing its go-plugin-api jar. A GoCD build
+    // directory keeps the jars of earlier builds too, so the newest is used.
+    goPluginApi = providers.gradleProperty('goPluginApiDir').map { dir ->
+        def jars = fileTree(dir) {
+            include 'go-plugin-api-*.jar'
+            exclude '*-sources.jar', '*-javadoc.jar'
+        }.files
+        if (jars.isEmpty()) {
+            throw new GradleException("No go-plugin-api jar found in ${file(dir)}")
+        }
+        def newest = jars.max { it.lastModified() }
+        logger.lifecycle("Building against ${newest}")
+        files(newest)
+    }.getOrElse(deps.goPluginApi)
 }
 
 subprojects {
@@ -59,7 +78,7 @@ subprojects {
     }
 
     dependencies {
-        compileOnly "cd.go.plugin:go-plugin-api:${project.goVersion}"
+        compileOnly rootProject.goPluginApi
 
         testImplementation platform(rootProject.deps.junit5)
         testImplementation 'org.junit.jupiter:junit-jupiter-api'
@@ -69,16 +88,12 @@ subprojects {
         testImplementation platform(rootProject.deps.mockito)
         testImplementation 'org.mockito:mockito-core'
         testImplementation 'org.mockito:mockito-junit-jupiter'
-        testImplementation "cd.go.plugin:go-plugin-api:${project.goVersion}"
+        testImplementation rootProject.goPluginApi
     }
 
     jar {
         preserveFileTimestamps = false
         reproducibleFileOrder = true
-
-        manifest {
-            attributes "Go-Version": project.goVersion
-        }
 
         archiveFileName = "${project.name}.jar"
     }
@@ -88,8 +103,44 @@ subprojects {
     }
 }
 
+// Released plugins the functional tests also use, saved under the names the tests refer to. Always the latest release.
+def releasedPlugins = [
+    'elastic-agent-skeleton-plugin.jar'  : 'gocd-contrib/elastic-agent-skeleton-plugin',
+    'docker-registry-artifact-plugin.jar': 'gocd/docker-registry-artifact-plugin',
+    'docker-elastic-agents-plugin.jar'   : 'gocd-contrib/docker-elastic-agents',
+    'k8s-elastic-agents.jar'             : 'gocd/kubernetes-elastic-agents',
+    'ldap_authorization_plugin.jar'      : 'gocd/gocd-ldap-authorization-plugin',
+    'yum_repo_poller_plugin.jar'         : 'gocd/gocd-yum-repository-poller-plugin',
+]
+
+// Without a token, GitHub only allows 60 API requests an hour from each IP address
+def githubToken = providers.environmentVariable('GITHUB_TOKEN')
+
+def downloadReleasedPlugins = releasedPlugins.collect { fileName, repo ->
+    tasks.register("download-${fileName - '.jar'}", Download) {
+        src { latestReleaseJarUrl(repo, githubToken.orNull) }
+        dest layout.buildDirectory.file("released-plugins/${fileName}")
+        retries 5
+    }
+}
+
+static String latestReleaseJarUrl(String repo, String token) {
+    def connection = new URL("https://api.github.com/repos/${repo}/releases/latest").openConnection()
+    connection.setRequestProperty('Accept', 'application/vnd.github+json')
+    if (token) {
+        connection.setRequestProperty('Authorization', "Bearer ${token}")
+    }
+    def release = connection.inputStream.withCloseable { new JsonSlurper().parse(it) }
+    def jars = release.assets.findAll { it.name.endsWith('.jar') }
+    if (jars.size() != 1) {
+        throw new GradleException("Expected one jar in the latest release of ${repo} (${release.tag_name}), but found ${jars*.name}")
+    }
+    return jars.first().browser_download_url
+}
+
 tasks.register('copyJarsToOnePlace', Copy) {
     dependsOn subprojects.jar
     from(subprojects.findAll { !['plugin-1', 'plugin-2'].contains(it.name) }.jar)
+    from(downloadReleasedPlugins)
     into project.file('target/go-plugins-dist/')
 }
